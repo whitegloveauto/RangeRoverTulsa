@@ -1,7 +1,7 @@
 import { NextResponse } from "next/server";
 import { supabaseAdmin } from "@/lib/supabase";
 import { requireWgaPerm } from "@/lib/session";
-import { cleanRecipe, getRecipes, saveRecipes } from "@/lib/smRecipes";
+import { cleanModels, cleanRecipe, getRecipes, saveBuild } from "@/lib/smRecipes";
 import { shopLaborRates } from "@/lib/shopmonkey";
 
 export const runtime = "nodejs";
@@ -19,8 +19,11 @@ export async function GET() {
 
 const norm = (v: string) => v.toLowerCase().replace(/\s+/g, " ").trim();
 
-// PUT { item_id, lines: [...] | [], everywhere?: boolean }
-//   everywhere = also use it for the same-named package (same service name) at every other brand.
+// PUT { item_id, build_id?, models: null | string[], lines: [...] | [], everywhere?: boolean }
+//   build_id   = the build being changed (omit for a new one)
+//   models     = null → the build for every vehicle without its own; [..] → only these vehicles
+//   lines []   = remove that build
+//   everywhere = (every-vehicle build only) also use it for the same-named package at every other brand
 export async function PUT(req: Request) {
   const s = await requireWgaPerm("pricing");
   if (!s) return NextResponse.json({ error: "You don't have access to this." }, { status: 403 });
@@ -28,20 +31,23 @@ export async function PUT(req: Request) {
   if (!b?.item_id) return NextResponse.json({ error: "Invalid request." }, { status: 400 });
   const cleaned = cleanRecipe(b);
   if ("error" in cleaned) return NextResponse.json({ error: cleaned.error }, { status: 400 });
+  const scope = cleaned.recipe ? cleanModels(b.models) : { models: null };
+  if ("error" in scope) return NextResponse.json({ error: scope.error }, { status: 400 });
 
   const { data: item } = await supabaseAdmin.from("dealer_service_items").select("id, name, service_id").eq("id", b.item_id).maybeSingle();
   if (!item) return NextResponse.json({ error: "Package not found." }, { status: 404 });
-  const ids = [item.id as string];
+  const ids: string[] = [];
   if (b.everywhere) {
     const { data: svc } = await supabaseAdmin.from("dealer_services").select("name").eq("id", item.service_id).maybeSingle();
     const { data: services } = await supabaseAdmin.from("dealer_services").select("id, name").limit(2000);
     const sameSvc = (services || []).filter((x) => norm(x.name) === norm(svc?.name || "")).map((x) => x.id);
     if (sameSvc.length) {
       const { data: items } = await supabaseAdmin.from("dealer_service_items").select("id, name").in("service_id", sameSvc).limit(5000);
-      for (const it of items || []) if (norm(it.name) === norm(item.name) && !ids.includes(it.id)) ids.push(it.id);
+      for (const it of items || []) if (norm(it.name) === norm(item.name) && it.id !== item.id && !ids.includes(it.id)) ids.push(it.id);
     }
   }
-  const ok = await saveRecipes(ids, cleaned.recipe, s.userName || "WGA");
-  if (!ok) return NextResponse.json({ error: "Could not save the build." }, { status: 500 });
-  return NextResponse.json({ ok: true, applied: ids.length, recipe: cleaned.recipe });
+  const buildId = typeof b.build_id === "string" && b.build_id ? b.build_id : null;
+  const res = await saveBuild(item.id as string, buildId, scope.models, cleaned.recipe ? cleaned.recipe.lines : null, s.userName || "WGA", ids);
+  if ("error" in res) return NextResponse.json({ error: res.error }, { status: res.status });
+  return NextResponse.json({ ok: true, applied: res.applied });
 }

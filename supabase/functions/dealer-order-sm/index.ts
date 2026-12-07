@@ -58,7 +58,7 @@ const cents = (n: number) => Math.round(Number(n || 0) * 100);
 type RLine = { kind: "labor" | "material"; name: string; qty: number; price: number | null; cost?: number | null; part_number?: string | null; balance?: boolean };
 type Recipe = { lines: RLine[] };
 
-async function loadRecipes(): Promise<Record<string, Recipe>> {
+async function loadRecipes(): Promise<Record<string, any>> {
   try {
     const [row] = await sb("dealer_program_settings?key=eq.sm-recipes&select=value");
     const v = typeof row?.value === "string" ? JSON.parse(row.value) : row?.value;
@@ -66,6 +66,16 @@ async function loadRecipes(): Promise<Record<string, Recipe>> {
   } catch (_) {
     return {};
   }
+}
+
+// A package can hold several builds: one per set of checked vehicles, plus one for every other vehicle.
+// (First version stored a bare { lines } = one build for every vehicle; still read.)
+const modelKey = (m: unknown) => String(m ?? "").toLowerCase().replace(/\s+/g, " ").trim();
+function pickBuild(r: any, model: string): any {
+  if (!r) return null;
+  const builds: any[] = Array.isArray(r.builds) ? r.builds.filter((b: any) => b && Array.isArray(b.lines)) : Array.isArray(r.lines) ? [{ models: null, lines: r.lines }] : [];
+  const k = modelKey(model);
+  return builds.find((b) => Array.isArray(b.models) && b.models.some((m: any) => modelKey(m) === k)) || builds.find((b) => !Array.isArray(b.models)) || null;
 }
 
 // A build is only used when it is complete: named lines with a quantity and exactly one balance line.
@@ -147,7 +157,7 @@ async function finishRecipes(orderId: string, orderNumber: string, quoteId: stri
 }
 
 // Step 4 of a ticket: one ShopMonkey service per ordered package.
-//  • Package has a White Glove "build" (dealer_program_settings key "sm-recipes"): its labor and
+//  • Package has a White Glove "build" for this vehicle (dealer_program_settings key "sm-recipes"): its labor and
 //    material lines go on the service, and one line absorbs the difference so the service totals
 //    the dealer cost for this model.
 //  • No build: one part line at the dealer cost.
@@ -156,9 +166,9 @@ async function finishRecipes(orderId: string, orderNumber: string, quoteId: stri
 // later with POST …/part gets taxed, so every part is created here and only ever updated.
 // wait=false: return as soon as the lines are on the RO and finish their prices in the background
 // (keeps "Submit order" fast); wait=true: finish first and report the result.
-async function addServices(orderId: string, orderNumber: string, quoteId: string, quoteNumber: string, dealerName: string, lines: any[], token: string, wait: boolean, recipesOverride?: Record<string, any>) {
+async function addServices(orderId: string, orderNumber: string, quoteId: string, quoteNumber: string, dealerName: string, model: string, lines: any[], token: string, wait: boolean, recipesOverride?: Record<string, any>) {
   const recipes = recipesOverride ?? (await loadRecipes());
-  const plan = lines.map((l) => ({ l, r: usableRecipe(recipes[l.item_id]) }));
+  const plan = lines.map((l) => ({ l, r: usableRecipe(pickBuild(recipes[l.item_id], model)) }));
   const svcBody = plan.map(({ l, r }) => {
     const base = {
       name: `${l.service} — ${l.name}`.replace(/\s+/g, " "),
@@ -220,7 +230,7 @@ Deno.serve(async (req) => {
     const o = await sm("GET", `/order?limit=1&where=${w}`, token);
     const ord = o.data?.data?.[0];
     if (!ord) return json({ found: false });
-    const res = await addServices(String(ord.id), String(ord.number ?? ""), "", "BUILD-TEST", "Build test", body.lines || [], token, true, body.recipes || undefined);
+    const res = await addServices(String(ord.id), String(ord.number ?? ""), "", "BUILD-TEST", "Build test", String(body.model || ""), body.lines || [], token, true, body.recipes || undefined);
     const after = await sm("GET", `/order/${ord.id}/service`, token);
     const mine = (after.data?.data ?? []).filter((x: any) => (res.ids || []).includes(x.id));
     return json({
@@ -298,7 +308,7 @@ Deno.serve(async (req) => {
     steps.order = { id: order.id, number: order.number };
 
     // 4. services — one per line item (see addServices)
-    steps.services = await addServices(String(order.id), String(order.number ?? ""), quoteId, String(q.quote_number), dealerName, lines, token, false);
+    steps.services = await addServices(String(order.id), String(order.number ?? ""), quoteId, String(q.quote_number), dealerName, String(q.vehicle_model || ""), lines, token, false);
 
     await sb(`dealer_quotes?id=eq.${quoteId}`, {
       method: "PATCH", headers: { Prefer: "return=minimal" },

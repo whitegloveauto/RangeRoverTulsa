@@ -10,15 +10,43 @@ export interface SmRecipeLine {
   part_number?: string | null; // material only
   balance?: boolean; // this line absorbs the difference
 }
-export interface SmRecipe {
+// One build: its lines, and the vehicles it is for. models === null → every vehicle that has no build
+// of its own; otherwise only the listed models (names as in the vehicle/pricing list).
+export interface SmBuild {
+  id: string;
+  models: string[] | null;
   lines: SmRecipeLine[];
   updated_at?: string;
   updated_by?: string;
 }
+// What is stored per package. `builds` is the current shape; a bare `lines` is the first version
+// (one build for every vehicle) and is still read.
+export interface SmRecipe {
+  builds?: SmBuild[];
+  lines?: SmRecipeLine[];
+  updated_at?: string;
+  updated_by?: string;
+}
+
+export const modelKey = (m: unknown) => String(m ?? "").toLowerCase().replace(/\s+/g, " ").trim();
+
+// A package's builds, whichever shape it was saved in.
+export function buildsOf(r: SmRecipe | null | undefined): SmBuild[] {
+  if (!r) return [];
+  if (Array.isArray(r.builds)) return r.builds.filter((b) => b && Array.isArray(b.lines) && b.lines.length);
+  return Array.isArray(r.lines) && r.lines.length ? [{ id: "all", models: null, lines: r.lines, updated_at: r.updated_at, updated_by: r.updated_by }] : [];
+}
+
+// The build an order for this model uses: the one that lists the model, else the all-vehicles one.
+export function buildFor(r: SmRecipe | null | undefined, model: string): SmBuild | null {
+  const builds = buildsOf(r);
+  const k = modelKey(model);
+  return builds.find((b) => b.models?.some((m) => modelKey(m) === k)) || builds.find((b) => b.models === null) || null;
+}
 
 // How a build lands on one dealer price (dollars). Mirrors the ticket builder, for the editor's preview.
 // defaultRate = the shop's default labor rate ($/hour) for labor lines without their own rate.
-export function previewRecipe(recipe: SmRecipe, price: number, defaultRate: number) {
+export function previewRecipe(recipe: { lines: SmRecipeLine[] }, price: number, defaultRate: number) {
   const cents = (n: number) => Math.round(n * 100);
   const T = cents(price);
   let fixed = 0;

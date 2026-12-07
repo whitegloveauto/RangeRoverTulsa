@@ -2,7 +2,7 @@
 
 import { useEffect, useMemo, useState } from "react";
 import type { PricingBook } from "@/lib/types";
-import { previewRecipe, type SmRecipe, type SmRecipeLine } from "@/lib/smRecipeShared";
+import { buildsOf, modelKey, previewRecipe, type SmBuild, type SmRecipe, type SmRecipeLine } from "@/lib/smRecipeShared";
 
 // WGA admin: how each package is built on the ShopMonkey RO — its labor and material lines.
 // Internal to White Glove; nothing here is ever shown to a dealership.
@@ -13,12 +13,16 @@ type Draft = { kind: "labor" | "material"; name: string; qty: string; price: str
 const money = (n: number) => "$" + n.toLocaleString("en-US", { minimumFractionDigits: 2, maximumFractionDigits: 2 });
 const toDraft = (l: SmRecipeLine): Draft => ({ kind: l.kind, name: l.name, qty: String(l.qty), price: l.price === null || l.price === undefined ? "" : String(l.price), cost: l.cost === null || l.cost === undefined ? "" : String(l.cost), part_number: l.part_number || "", balance: !!l.balance });
 const fromDraft = (d: Draft): SmRecipeLine => ({ kind: d.kind, name: d.name.trim(), qty: Number(d.qty), price: d.balance || d.price.trim() === "" ? null : Number(d.price), cost: d.cost.trim() === "" ? null : Number(d.cost), part_number: d.part_number.trim() || null, balance: d.balance });
-const summary = (r: SmRecipe | undefined) => {
-  if (!r?.lines?.length) return "No build yet — goes on the ticket as one line at the dealer price";
+const summary = (r: { lines: SmRecipeLine[] }) => {
   const lab = r.lines.filter((l) => l.kind === "labor");
   const mat = r.lines.filter((l) => l.kind === "material");
   const hours = lab.reduce((s, l) => s + l.qty, 0);
   return [lab.length ? `${lab.length} labor line${lab.length > 1 ? "s" : ""} (${hours} hr)` : "", mat.length ? `${mat.length} material line${mat.length > 1 ? "s" : ""}` : ""].filter(Boolean).join(" · ");
+};
+// Who a build is for, in a few words
+const scopeLabel = (b: SmBuild, hasSpecific: boolean) => {
+  if (b.models === null) return hasSpecific ? "All other vehicles" : "Every vehicle";
+  return b.models.length <= 4 ? b.models.join(", ") : `${b.models.slice(0, 4).join(", ")} +${b.models.length - 4} more`;
 };
 
 const inputStyle: React.CSSProperties = { width: "100%", background: "var(--bg)", border: "1px solid var(--stroke)", color: "var(--text)", padding: "8px 10px", fontFamily: "inherit", fontSize: 13 };
@@ -30,7 +34,11 @@ export default function TicketBuilds({ book }: { book: PricingBook }) {
   const [rates, setRates] = useState<Rate[]>([]);
   const [loaded, setLoaded] = useState(false);
   const [openSvc, setOpenSvc] = useState<string | null>(null);
-  const [editing, setEditing] = useState<string | null>(null); // item id
+  const [editing, setEditingKey] = useState<string | null>(null); // item id
+  const [buildId, setBuildId] = useState<string | null>(null); // the build being edited (null = a new one)
+  const [specific, setSpecific] = useState(false); // false = every vehicle without its own build
+  const [picked, setPicked] = useState<string[]>([]); // checked vehicles (when specific)
+  const setEditing = setEditingKey;
   const [draft, setDraft] = useState<Draft[]>([]);
   const [everywhere, setEverywhere] = useState(true);
   const [model, setModel] = useState("");
@@ -51,11 +59,17 @@ export default function TicketBuilds({ book }: { book: PricingBook }) {
   }, []);
 
   const defaultRate = rates[0]?.rate ?? 130;
-  const built = useMemo(() => book.services.reduce((n, s) => n + s.items.filter((i) => recipes[i.id]?.lines?.length).length, 0), [book, recipes]);
+  const built = useMemo(() => book.services.reduce((n, s) => n + s.items.filter((i) => buildsOf(recipes[i.id]).length).length, 0), [book, recipes]);
   const total = useMemo(() => book.services.reduce((n, s) => n + s.items.filter((i) => i.active).length, 0), [book]);
 
-  function start(itemId: string, svcName: string) {
-    const r = recipes[itemId];
+  // build = the one to edit; null = a new build for this package
+  function start(itemId: string, svcName: string, build: SmBuild | null) {
+    const existing = buildsOf(recipes[itemId]);
+    const r = build || (existing.length ? existing[existing.length - 1] : null); // a new build starts as a copy of the last one
+    const isSpecific = build ? build.models !== null : existing.some((b) => b.models === null);
+    setBuildId(build ? build.id : null);
+    setSpecific(isSpecific);
+    setPicked(build?.models ? build.models.filter((m) => book.models.some((x) => modelKey(x) === modelKey(m))) : []);
     setDraft(
       r?.lines?.length
         ? r.lines.map(toDraft)
@@ -67,8 +81,9 @@ export default function TicketBuilds({ book }: { book: PricingBook }) {
     setEverywhere(true);
     setMsg(null);
     setEditing(itemId);
-    const priced = book.models.find((m) => book.prices[m]?.[itemId]?.cost != null);
-    setModel(priced || book.models[0] || "");
+    const pool = build?.models ? book.models.filter((m) => build.models!.some((x) => modelKey(x) === modelKey(m))) : book.models;
+    const priced = pool.find((m) => book.prices[m]?.[itemId]?.cost != null);
+    setModel(priced || pool[0] || book.models[0] || "");
   }
   const patch = (i: number, p: Partial<Draft>) => setDraft((d) => d.map((l, j) => (j === i ? { ...l, ...p } : l)));
   const setBalance = (i: number) => setDraft((d) => d.map((l, j) => ({ ...l, balance: j === i })));
@@ -76,7 +91,7 @@ export default function TicketBuilds({ book }: { book: PricingBook }) {
   async function save(itemId: string, lines: Draft[]) {
     setBusy(true);
     setMsg(null);
-    const res = await fetch("/api/wga/recipes", { method: "PUT", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ item_id: itemId, lines: lines.map(fromDraft), everywhere }) });
+    const res = await fetch("/api/wga/recipes", { method: "PUT", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ item_id: itemId, build_id: buildId, models: specific ? picked : null, lines: lines.map(fromDraft), everywhere: everywhere && !specific }) });
     const d = await res.json().catch(() => ({}));
     setBusy(false);
     if (!res.ok) {
@@ -86,17 +101,31 @@ export default function TicketBuilds({ book }: { book: PricingBook }) {
     const fresh = await fetch("/api/wga/recipes").then((r) => (r.ok ? r.json() : null)).catch(() => null);
     if (fresh) setRecipes(fresh.recipes || {});
     setEditing(null);
-    setMsg({ text: lines.length ? `Build saved${d.applied > 1 ? ` for this package at ${d.applied} brands` : ""}. New orders use it from now on.` : "Build removed. New orders go back to one line at the dealer price.", kind: "ok" });
+    setMsg({ text: lines.length ? `Build saved${specific ? ` for ${picked.length} vehicle${picked.length === 1 ? "" : "s"}` : d.applied > 1 ? ` for this package at ${d.applied} brands` : ""}. New orders use it from now on.` : "Build removed. Orders it covered use the package's other build, or one line at the dealer price.", kind: "ok" });
   }
 
   // Live preview of the build being edited
-  const draftRecipe: SmRecipe | null = useMemo(() => {
+  // Vehicles that already have their own build for this package (other than the one being edited)
+  const claimed = useMemo(() => {
+    const set = new Set<string>();
+    if (editing) for (const b of buildsOf(recipes[editing])) if (b.id !== buildId) for (const m of b.models || []) set.add(modelKey(m));
+    return set;
+  }, [editing, buildId, recipes]);
+  const otherGeneral = !!editing && buildsOf(recipes[editing]).some((b) => b.id !== buildId && b.models === null);
+  // Vehicles this build would be used for
+  const covered = useMemo(() => (specific ? book.models.filter((m) => picked.some((x) => modelKey(x) === modelKey(m))) : book.models.filter((m) => !claimed.has(modelKey(m)))), [specific, picked, claimed, book]);
+  useEffect(() => {
+    if (editing && covered.length && !covered.includes(model)) setModel(covered.find((m) => book.prices[m]?.[editing]?.cost != null) || covered[0]);
+  }, [covered]); // eslint-disable-line react-hooks/exhaustive-deps
+  const toggle = (m: string) => setPicked((p) => (p.some((x) => modelKey(x) === modelKey(m)) ? p.filter((x) => modelKey(x) !== modelKey(m)) : [...p, m]));
+
+  const draftRecipe: { lines: SmRecipeLine[] } | null = useMemo(() => {
     const lines = draft.filter((l) => l.name.trim() && Number(l.qty) > 0).map(fromDraft);
     return lines.length && lines.filter((l) => l.balance).length === 1 ? { lines } : null;
   }, [draft]);
   const priceOf = (m: string) => (editing ? book.prices[m]?.[editing]?.cost ?? null : null);
   const preview = draftRecipe && model && priceOf(model) != null ? previewRecipe(draftRecipe, Number(priceOf(model)), defaultRate) : null;
-  const overModels = useMemo(() => (draftRecipe && editing ? book.models.filter((m) => priceOf(m) != null && previewRecipe(draftRecipe, Number(priceOf(m)), defaultRate).over > 0) : []), [draftRecipe, editing, book, defaultRate]); // eslint-disable-line react-hooks/exhaustive-deps
+  const overModels = useMemo(() => (draftRecipe && editing ? covered.filter((m) => priceOf(m) != null && previewRecipe(draftRecipe, Number(priceOf(m)), defaultRate).over > 0) : []), [draftRecipe, editing, book, defaultRate, covered]); // eslint-disable-line react-hooks/exhaustive-deps
 
   return (
     <div style={{ marginTop: 40 }}>
@@ -104,7 +133,7 @@ export default function TicketBuilds({ book }: { book: PricingBook }) {
         <div className="stage-eyebrow">SHOPMONKEY TICKET BUILDS · INTERNAL</div>
         <div className="stage-title" style={{ fontSize: 28 }}>How each package lands on the RO.</div>
         <div className="stage-sub">
-          Give a package its labor and material lines and every order for it builds the ShopMonkey service that way. One line absorbs the difference, so the service always totals what we bill the dealer for that model. Dealerships never see any of this.
+          Give a package its labor and material lines and every order for it builds the ShopMonkey service that way. A package can have more than one build: check the vehicles each one is for. One line absorbs the difference, so the service always totals what we bill the dealer for that model. Dealerships never see any of this.
           {loaded ? <> <b>{built} of {total}</b> packages have a build.</> : null}
         </div>
       </div>
@@ -113,7 +142,7 @@ export default function TicketBuilds({ book }: { book: PricingBook }) {
       {book.services.map((svc) => {
         const items = svc.items.filter((i) => i.active);
         if (!items.length) return null;
-        const n = items.filter((i) => recipes[i.id]?.lines?.length).length;
+        const n = items.filter((i) => buildsOf(recipes[i.id]).length).length;
         return (
           <div key={svc.id} className="card">
             <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 12, cursor: "pointer" }} onClick={() => setOpenSvc(openSvc === svc.id ? null : svc.id)}>
@@ -128,17 +157,67 @@ export default function TicketBuilds({ book }: { book: PricingBook }) {
                     <div style={{ display: "flex", justifyContent: "space-between", alignItems: "baseline", gap: 12, flexWrap: "wrap" }}>
                       <div>
                         <b>{it.name}</b>
-                        <div style={{ fontSize: 12, color: "var(--text-3)", marginTop: 3 }}>{summary(recipes[it.id])}</div>
+                        {buildsOf(recipes[it.id]).length ? null : <div style={{ fontSize: 12, color: "var(--text-3)", marginTop: 3 }}>No build yet — goes on the ticket as one line at the dealer price</div>}
                       </div>
                       {editing === it.id ? null : (
-                        <button className="btn-ghost btn-sm" onClick={() => start(it.id, svc.product_name || svc.name)}>
-                          {recipes[it.id]?.lines?.length ? "Edit build" : "Set up build"}
+                        <button className="btn-ghost btn-sm" onClick={() => start(it.id, svc.product_name || svc.name, null)}>
+                          {buildsOf(recipes[it.id]).length ? "+ Add another build" : "Set up build"}
                         </button>
                       )}
                     </div>
+                    {buildsOf(recipes[it.id])
+                      .slice()
+                      .sort((x, y) => Number(x.models === null) - Number(y.models === null))
+                      .map((bd, _i, list) => (
+                        <div key={bd.id} style={{ display: "flex", justifyContent: "space-between", alignItems: "baseline", gap: 12, flexWrap: "wrap", fontSize: 12.5, padding: "7px 0 0", opacity: editing === it.id && buildId !== bd.id ? 0.55 : 1 }}>
+                          <span>
+                            <span style={{ color: "var(--gold)" }} title={bd.models ? bd.models.join(", ") : undefined}>{scopeLabel(bd, list.some((x) => x.models !== null))}</span>
+                            <span style={{ color: "var(--text-3)" }}> · {summary(bd)}</span>
+                          </span>
+                          {editing === it.id ? null : (
+                            <button className="link-btn" onClick={() => start(it.id, svc.product_name || svc.name, bd)}>Edit</button>
+                          )}
+                        </div>
+                      ))}
 
                     {editing === it.id ? (
                       <div style={{ marginTop: 14 }}>
+                        {/* Which vehicles this build is for */}
+                        <div style={{ marginBottom: 16, padding: "14px 16px", background: "var(--bg)", border: "1px solid var(--stroke-soft)" }}>
+                          <div style={{ fontSize: 10, letterSpacing: "0.16em", textTransform: "uppercase", color: "var(--text-3)", marginBottom: 10 }}>Vehicles this build is for</div>
+                          <div style={{ display: "flex", gap: 22, flexWrap: "wrap", fontSize: 13 }}>
+                            <label className="check" style={{ opacity: otherGeneral ? 0.5 : 1 }} title={otherGeneral ? "This package already has a build for every other vehicle" : undefined}>
+                              <input type="radio" name={`scope-${it.id}`} checked={!specific} disabled={otherGeneral} onChange={() => setSpecific(false)} /> {claimed.size ? "Every other vehicle" : "Every vehicle"}
+                            </label>
+                            <label className="check">
+                              <input type="radio" name={`scope-${it.id}`} checked={specific} onChange={() => setSpecific(true)} /> Only the vehicles I check
+                            </label>
+                          </div>
+                          {specific ? (
+                            <>
+                              <div style={{ display: "flex", gap: 14, alignItems: "center", flexWrap: "wrap", margin: "12px 0 8px", fontSize: 12 }}>
+                                <b>{picked.length} checked</b>
+                                <button className="link-btn" onClick={() => setPicked(book.models.filter((m) => !claimed.has(modelKey(m))))}>Check all</button>
+                                <button className="link-btn" onClick={() => setPicked([])}>Clear</button>
+                              </div>
+                              <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fill, minmax(210px, 1fr))", gap: "6px 16px", maxHeight: 260, overflowY: "auto" }}>
+                                {book.models.map((m) => {
+                                  const taken = claimed.has(modelKey(m));
+                                  return (
+                                    <label key={m} className="check" style={{ fontSize: 13, opacity: taken ? 0.45 : 1 }} title={taken ? "Already has its own build for this package" : undefined}>
+                                      <input type="checkbox" disabled={taken} checked={!taken && picked.some((x) => modelKey(x) === modelKey(m))} onChange={() => toggle(m)} /> {m}
+                                      {taken ? <span style={{ fontSize: 11, color: "var(--text-3)" }}> · has its own build</span> : null}
+                                    </label>
+                                  );
+                                })}
+                              </div>
+                            </>
+                          ) : (
+                            <div style={{ fontSize: 12, color: "var(--text-3)", marginTop: 10, lineHeight: 1.5 }}>
+                              {claimed.size ? `Used for every vehicle except the ${claimed.size} that ${claimed.size === 1 ? "has its" : "have their"} own build.` : "Used for every vehicle. To build some vehicles differently, add another build and check them there."}
+                            </div>
+                          )}
+                        </div>
                         <div style={{ overflowX: "auto" }}>
                           <table style={{ width: "100%", borderCollapse: "collapse", minWidth: 760 }}>
                             <thead>
@@ -220,7 +299,7 @@ export default function TicketBuilds({ book }: { book: PricingBook }) {
                           <div style={{ display: "flex", gap: 12, alignItems: "center", flexWrap: "wrap", marginBottom: 10 }}>
                             <span style={{ fontSize: 10, letterSpacing: "0.16em", textTransform: "uppercase", color: "var(--text-3)" }}>Preview on</span>
                             <select style={{ ...inputStyle, width: "auto", minWidth: 200 }} value={model} aria-label="Preview model" onChange={(e) => setModel(e.target.value)}>
-                              {book.models.map((m) => (
+                              {(covered.length ? covered : book.models).map((m) => (
                                 <option key={m} value={m}>{m}{priceOf(m) == null ? " (not priced)" : ""}</option>
                               ))}
                             </select>
@@ -264,14 +343,18 @@ export default function TicketBuilds({ book }: { book: PricingBook }) {
                           </div>
                         </div>
 
-                        <label className="check" style={{ marginTop: 14 }}>
-                          <input type="checkbox" checked={everywhere} onChange={(e) => setEverywhere(e.target.checked)} /> Use this build for &ldquo;{it.name}&rdquo; at every dealership brand (Range Rover, Porsche, Mercedes…)
-                        </label>
+                        {specific ? (
+                          <div style={{ fontSize: 12, color: "var(--text-3)", marginTop: 14 }}>A build for checked vehicles applies to this brand&apos;s vehicle list only.</div>
+                        ) : (
+                          <label className="check" style={{ marginTop: 14 }}>
+                            <input type="checkbox" checked={everywhere} onChange={(e) => setEverywhere(e.target.checked)} /> Use this build for &ldquo;{it.name}&rdquo; at every dealership brand (Range Rover, Porsche, Mercedes…)
+                          </label>
+                        )}
                         <div style={{ display: "flex", gap: 10, marginTop: 14, flexWrap: "wrap" }}>
-                          <button className="btn-primary btn-sm" disabled={busy || !draft.length} onClick={() => save(it.id, draft)}>{busy ? "Saving…" : "Save build"}</button>
+                          <button className="btn-primary btn-sm" disabled={busy || !draft.length || (specific && !picked.length)} onClick={() => save(it.id, draft)}>{busy ? "Saving…" : "Save build"}</button>
                           <button className="btn-ghost btn-sm" disabled={busy} onClick={() => setEditing(null)}>Cancel</button>
-                          {recipes[it.id]?.lines?.length ? (
-                            <button className="btn-ghost btn-sm" disabled={busy} style={{ marginLeft: "auto" }} onClick={() => save(it.id, [])}>Remove build</button>
+                          {buildId ? (
+                            <button className="btn-ghost btn-sm" disabled={busy} style={{ marginLeft: "auto" }} onClick={() => save(it.id, [])}>Remove this build</button>
                           ) : null}
                         </div>
                       </div>
