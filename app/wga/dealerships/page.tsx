@@ -22,6 +22,7 @@ interface DealershipRow {
   billing_label?: string;
   active: boolean;
   hide_cost_from_users: boolean;
+  old_slugs?: string[];
 }
 interface BrandRow { key: string; name: string; make: string; logo_light_url: string; theme: Record<string, string>; tagline: string | null }
 
@@ -32,7 +33,7 @@ export default function WgaDealershipsPage() {
   const [users, setUsers] = useState<DealerUser[]>([]);
   const [brands, setBrands] = useState<BrandRow[]>([]);
   const [msg, setMsg] = useState("");
-  const [modal, setModal] = useState<null | { kind: "user"; dealership: DealershipRow } | { kind: "pw"; user: DealerUser } | { kind: "dpw"; dealership: DealershipRow } | { kind: "new" } | { kind: "brand"; brand?: BrandRow }>(null);
+  const [modal, setModal] = useState<null | { kind: "user"; dealership: DealershipRow } | { kind: "pw"; user: DealerUser } | { kind: "dpw"; dealership: DealershipRow } | { kind: "new" } | { kind: "brand"; brand?: BrandRow } | { kind: "edit"; dealership: DealershipRow }>(null);
 
   async function load() {
     const r = await fetch("/api/wga/dealerships");
@@ -97,8 +98,15 @@ export default function WgaDealershipsPage() {
               <div key={d.id} className="card" style={{ opacity: d.active ? 1 : 0.6, borderColor: d.active ? undefined : "var(--warn)" }}>
                 <div style={{ display: "flex", justifyContent: "space-between", alignItems: "baseline", gap: 16, flexWrap: "wrap" }}>
                   <div>
-                    <h3 style={{ marginBottom: 2 }}>{d.name}{d.active ? null : <span className="status-pill cancelled" style={{ marginLeft: 10, verticalAlign: "middle" }}>Inactive — logins blocked</span>}</h3>
-                    <div style={{ fontSize: 11, color: "var(--text-3)", letterSpacing: "0.1em" }}>{d.location} · {d.brand} · slug <b style={{ color: "var(--text-2)" }}>{d.slug}</b></div>
+                    <h3 style={{ marginBottom: 2 }}>
+                      {d.name}
+                      {d.active ? null : <span className="status-pill cancelled" style={{ marginLeft: 10, verticalAlign: "middle" }}>Inactive — logins blocked</span>}
+                      <button className="link-btn" style={{ marginLeft: 10, verticalAlign: "middle" }} onClick={() => setModal({ kind: "edit", dealership: d })}>Edit name &amp; slug</button>
+                    </h3>
+                    <div style={{ fontSize: 11, color: "var(--text-3)", letterSpacing: "0.1em" }}>
+                      {d.location} · {d.brand} · slug <b style={{ color: "var(--text-2)" }}>{d.slug}</b>
+                      {d.old_slugs?.length ? <span title="Old slugs keep working"> · also {d.old_slugs.join(", ")}</span> : null}
+                    </div>
                     <div style={{ fontSize: 11, color: "var(--text-3)", marginTop: 4 }}>Portal: {(d.hostnames || []).length ? (d.hostnames || []).map((h) => <a key={h} href={`https://${h}`} target="_blank" rel="noreferrer" style={{ color: "var(--gold)", marginRight: 10 }}>{h}</a>) : <span>no hostname yet</span>}
                       <button className="link-btn" onClick={() => { const v = prompt("Hostnames for this dealership (comma separated):", (d.hostnames || []).join(", ")); if (v !== null) act({ action: "dealership.update", id: d.id, hostnames: v }).catch((er) => setMsg(er.message)); }}>edit</button>
                     </div>
@@ -201,7 +209,86 @@ export default function WgaDealershipsPage() {
 function Modal({ modal, onClose, act, brands, dealerships, reload }: { modal: any; onClose: () => void; act: (b: any) => Promise<void>; brands: BrandRow[]; dealerships: DealershipRow[]; reload: () => Promise<void> }) {
   if (modal.kind === "new") return <NewDealershipModal onClose={onClose} act={act} brands={brands} dealerships={dealerships} />;
   if (modal.kind === "brand") return <BrandModal onClose={onClose} brand={modal.brand} brands={brands} reload={reload} />;
+  if (modal.kind === "edit") return <EditDealershipModal onClose={onClose} dealership={modal.dealership} reload={reload} />;
   return <AccountModal modal={modal} onClose={onClose} act={act} />;
+}
+
+// Rename a dealership / give it a new slug. The old slug keeps working; renaming can carry the
+// new name over to the dealership's customer in ShopMonkey so new ROs stay on the same customer.
+function EditDealershipModal({ onClose, dealership: d, reload }: { onClose: () => void; dealership: DealershipRow; reload: () => Promise<void> }) {
+  const [f, setF] = useState({ name: d.name, short_name: d.short_name || "", location: d.location || "", slug: d.slug });
+  const [renameSm, setRenameSm] = useState(true);
+  const [err, setErr] = useState("");
+  const [busy, setBusy] = useState(false);
+  const [done, setDone] = useState<string[] | null>(null);
+  const set = (k: keyof typeof f, v: string) => setF((x) => ({ ...x, [k]: v }));
+  const newSlug = slugify(f.slug);
+  const nameChanged = f.name.replace(/\s+/g, " ").trim() !== d.name;
+  const slugChanged = !!newSlug && newSlug !== d.slug;
+  async function go(e: React.FormEvent) {
+    e.preventDefault();
+    setBusy(true);
+    setErr("");
+    const r = await fetch("/api/wga/dealerships", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ action: "dealership.update", id: d.id, name: f.name, short_name: f.short_name, location: f.location, slug: f.slug, rename_shopmonkey: nameChanged && renameSm }),
+    });
+    const j = await r.json().catch(() => ({}));
+    setBusy(false);
+    if (!r.ok) {
+      setErr(j.error || "Could not save.");
+      return;
+    }
+    await reload();
+    if (j.notes?.length) setDone(j.notes);
+    else onClose();
+  }
+  if (done) {
+    return (
+      <div className="modal-bg" onClick={onClose}>
+        <div className="modal" onClick={(e) => e.stopPropagation()} style={{ maxWidth: 520 }}>
+          <h3>Saved</h3>
+          {done.map((n, i) => (
+            <p key={i} style={{ fontSize: 13, lineHeight: 1.6, margin: "0 0 8px" }}>{n}</p>
+          ))}
+          <div className="actions">
+            <button type="button" className="btn-primary btn-sm" onClick={onClose}>Done</button>
+          </div>
+        </div>
+      </div>
+    );
+  }
+  return (
+    <div className="modal-bg" onClick={onClose}>
+      <form className="modal" onClick={(e) => e.stopPropagation()} onSubmit={go} style={{ maxWidth: 560 }}>
+        <h3>Edit · {d.name}</h3>
+        <div style={{ display: "grid", gap: 12, gridTemplateColumns: "1fr 1fr" }}>
+          <div className="field" style={{ gridColumn: "1 / -1" }}><label>Dealership name</label><input value={f.name} onChange={(e) => set("name", e.target.value)} required placeholder="Land Rover Tulsa" /></div>
+          <div className="field"><label>Short name</label><input value={f.short_name} onChange={(e) => set("short_name", e.target.value)} placeholder={f.name} /><p style={{ fontSize: 11, color: "var(--text-3)", marginTop: 6 }}>Browser tab, home-screen icon and link previews.</p></div>
+          <div className="field"><label>Location</label><input value={f.location} onChange={(e) => set("location", e.target.value)} placeholder="Tulsa, OK" /></div>
+          <div className="field" style={{ gridColumn: "1 / -1" }}>
+            <label>Slug</label>
+            <input value={f.slug} onChange={(e) => set("slug", e.target.value)} required autoCapitalize="none" autoCorrect="off" spellCheck={false} placeholder="land-rover-tulsa" />
+            <p style={{ fontSize: 11, color: "var(--text-3)", marginTop: 6, lineHeight: 1.5 }}>
+              {slugChanged ? <>Saves as <b>{newSlug}</b>. The current slug <b>{d.slug}</b> keeps working too{d.old_slugs?.length ? <>, and so do {d.old_slugs.join(", ")}</> : null}.</> : <>The internal ID for this dealership. Changing it keeps the old one working. Their portal link ({(d.hostnames || [])[0] || "no hostname yet"}) doesn&apos;t change.</>}
+            </p>
+          </div>
+          {nameChanged ? (
+            <label className="check" style={{ gridColumn: "1 / -1", alignItems: "flex-start", lineHeight: 1.5 }}>
+              <input type="checkbox" checked={renameSm} onChange={(e) => setRenameSm(e.target.checked)} style={{ marginTop: 3 }} />
+              <span>Also rename their customer in ShopMonkey from &ldquo;{d.name}&rdquo; to &ldquo;{f.name.replace(/\s+/g, " ").trim()}&rdquo;, so new ROs stay on the same customer and their invoices show the new name.</span>
+            </label>
+          ) : null}
+        </div>
+        <div className="err">{err}</div>
+        <div className="actions">
+          <button type="button" className="btn-ghost btn-sm" onClick={onClose}>Cancel</button>
+          <button type="submit" className="btn-primary btn-sm" disabled={busy || !f.name.trim() || !newSlug}>{busy ? "Saving…" : "Save"}</button>
+        </div>
+      </form>
+    </div>
+  );
 }
 
 function AccountModal({ modal, onClose, act }: { modal: any; onClose: () => void; act: (b: any) => Promise<void> }) {

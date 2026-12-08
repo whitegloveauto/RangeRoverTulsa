@@ -2,6 +2,7 @@ import { NextResponse } from "next/server";
 import bcrypt from "bcryptjs";
 import { supabaseAdmin } from "@/lib/supabase";
 import { createSession, setSessionCookie } from "@/lib/session";
+import { cleanSlug, dealershipIdForSlug } from "@/lib/dealerSlugs";
 import { currentTenant } from "@/lib/tenant";
 
 export const runtime = "nodejs";
@@ -34,10 +35,13 @@ export async function POST(req: Request) {
     if (staff) return NextResponse.json({ error: "That's a White Glove Auto account — sign in at /wga instead.", wga: true }, { status: 401 });
   }
 
+  // current slug or one the dealership used to have (old slugs keep working after a rename)
+  const dealershipId = tenant && (!body.slug || cleanSlug(body.slug) === tenant.dealership.slug) ? tenant.dealership.id : await dealershipIdForSlug(slug);
+  if (!dealershipId) return genericFail;
   const { data: dealership, error } = await supabaseAdmin
     .from("dealer_dealerships")
     .select("id, slug, name, brand, location, password_hash, active, hide_cost_from_users")
-    .eq("slug", slug)
+    .eq("id", dealershipId)
     .single();
   if (error || !dealership || !dealership.active) return genericFail;
 

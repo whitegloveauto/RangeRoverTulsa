@@ -4,6 +4,8 @@ import { NextResponse } from "next/server";
 import bcrypt from "bcryptjs";
 import { supabaseAdmin } from "@/lib/supabase";
 import { requireWgaPerm } from "@/lib/session";
+import { cleanSlug, keepOldSlug, slugAliases, slugTakenBy } from "@/lib/dealerSlugs";
+import { renameShopMonkeyCustomer } from "@/lib/shopmonkey";
 
 export const runtime = "nodejs";
 
@@ -17,15 +19,17 @@ export async function GET() {
   ]);
   const { data: brands } = await supabaseAdmin.from("dealer_brands").select("key, name, make, logo_light_url, theme, tagline").order("name");
   if (d.error || u.error) return NextResponse.json({ error: "Could not load dealerships." }, { status: 500 });
+  const aliases = await slugAliases();
   const dealerships = await Promise.all((d.data || []).map(async (x: any) => {
     const billing = await getBillingTerms(x.id, x.billing_terms);
-    return { ...x, billing, billing_label: termsLabel(billing) };
+    return { ...x, billing, billing_label: termsLabel(billing), old_slugs: Object.keys(aliases).filter((k) => aliases[k] === x.id) };
   }));
   return NextResponse.json({ dealerships, users: u.data || [], brands: (brands || []).map((b: any) => ({ ...b, logo_light_url: brandLogos(b).screen })) });
 }
 
 // POST — actions
-//  dealership.update   {id, name?, location?, active?, hide_cost_from_users?, billing_terms?}
+//  dealership.update   {id, name?, short_name?, slug?, location?, active?, hide_cost_from_users?, billing_terms?, rename_shopmonkey?}
+//                      a new slug keeps the old one working; a new name can rename the ShopMonkey customer too
 //  dealership.password {id, password}        (legacy shared password)
 //  user.create         {dealership_id, email, name, role, password}
 //  user.update         {id, name?, role?, active?}
@@ -48,6 +52,8 @@ export async function POST(req: Request) {
       const slug = String(b.slug || "").trim().toLowerCase().replace(/[^a-z0-9-]+/g, "-").replace(/^-|-$/g, "");
       const brand_key = String(b.brand_key || "").trim();
       if (!name || !slug || !brand_key) return fail("Name, slug and brand are required.", 400);
+      const takenBy = await slugTakenBy(slug, null);
+      if (takenBy) return fail(`That slug is already used by ${takenBy}.`, 400);
       const { data: br } = await supabaseAdmin.from("dealer_brands").select("key, make").eq("key", brand_key).maybeSingle();
       if (!br) return fail("Unknown brand.", 400);
       const hostnames = String(b.hostnames || "").split(/[,\s]+/).map((h: string) => h.trim().toLowerCase()).filter(Boolean);
@@ -85,6 +91,21 @@ export async function POST(req: Request) {
     case "dealership.update": {
       const patch: any = { updated_at: new Date().toISOString() };
       for (const k of ["name", "short_name", "location", "active", "hide_cost_from_users", "billing_terms", "brand_key", "logo_url", "theme_override"]) if (b[k] !== undefined) patch[k] = b[k];
+      for (const k of ["name", "short_name", "location"]) if (typeof patch[k] === "string") patch[k] = patch[k].replace(/\s+/g, " ").trim() || (k === "name" ? "" : null);
+      if (patch.name === "") return fail("The dealership needs a name.", 400);
+      const { data: cur } = await supabaseAdmin.from("dealer_dealerships").select("id, slug, name").eq("id", b.id).maybeSingle();
+      if (!cur) return fail("Dealership not found.", 404);
+      let newSlug: string | null = null;
+      if (b.slug !== undefined) {
+        newSlug = cleanSlug(b.slug);
+        if (!newSlug) return fail("The slug can only use letters, numbers and dashes.", 400);
+        if (newSlug === cur.slug) newSlug = null;
+        else {
+          const takenBy = await slugTakenBy(newSlug, cur.id);
+          if (takenBy) return fail(`That slug is already used by ${takenBy}.`, 400);
+          patch.slug = newSlug;
+        }
+      }
       if (b.billing_terms !== undefined) {
         const n = Number(b.billing_terms);
         if (!Number.isInteger(n) || n < 0 || n > 180) return fail("Net terms must be a whole number of days (0–180).", 400);
@@ -96,7 +117,18 @@ export async function POST(req: Request) {
         if (br) patch.brand = br.make;
       }
       const { error } = await supabaseAdmin.from("dealer_dealerships").update(patch).eq("id", b.id);
-      return error ? fail("Could not update dealership.") : NextResponse.json({ ok: true });
+      if (error) return fail(error.code === "23505" ? "That slug is already taken." : "Could not update dealership.");
+      const notes: string[] = [];
+      if (newSlug) {
+        const kept = await keepOldSlug(cur.id, cur.slug, newSlug);
+        notes.push(kept ? `Slug is now "${newSlug}" — "${cur.slug}" still works too.` : `Slug is now "${newSlug}", but the old one could not be kept — tell Claude.`);
+      }
+      let shopmonkey: { ok: boolean; changed: boolean; note: string } | null = null;
+      if (patch.name && patch.name !== cur.name && b.rename_shopmonkey) {
+        shopmonkey = await renameShopMonkeyCustomer(cur.name, patch.name);
+        if (shopmonkey.note) notes.push(shopmonkey.note);
+      }
+      return NextResponse.json({ ok: true, notes, shopmonkey });
     }
     case "dealership.billing": {
       // { id, billing: { cycle: receipt|weekly|biweekly|net, net_days?, pay_day?, anchor? } }

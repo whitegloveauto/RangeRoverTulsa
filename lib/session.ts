@@ -108,7 +108,7 @@ export async function getSession(): Promise<SessionClaims | null> {
   // Deactivating a dealership or a login must take effect now, not when the 30-day cookie expires.
   // Access (cost visibility etc.) is also read live, so an admin's change applies on the next tap.
   const [{ data: d }, doc, u] = await Promise.all([
-    supabaseAdmin.from("dealer_dealerships").select("active, hide_cost_from_users").eq("id", s.dealershipId).maybeSingle(),
+    supabaseAdmin.from("dealer_dealerships").select("active, hide_cost_from_users, name").eq("id", s.dealershipId).maybeSingle(),
     getAccessDoc(s.dealershipId),
     s.userId && !s.viewAs ? supabaseAdmin.from("dealer_users").select("active, role").eq("id", s.userId).maybeSingle().then((r) => r.data) : Promise.resolve(null),
   ]);
@@ -117,6 +117,7 @@ export async function getSession(): Promise<SessionClaims | null> {
     if (u && !u.active) return null;
     if (u) s.role = u.role === "admin" ? "admin" : "user"; // role changes apply immediately too
   }
+  if (d?.name) s.name = d.name; // a renamed dealership shows its new name without signing in again
   s.access = resolveAccess(doc, s.viewAs ? null : s.userId, s.role, !!d?.hide_cost_from_users);
   s.canSeeCost = s.access.see_cost;
   s.needsSetup = s.role === "admin" && !s.viewAs && !doc.setup?.done;

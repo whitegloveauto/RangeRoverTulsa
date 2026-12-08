@@ -2,6 +2,7 @@ import { headers } from "next/headers";
 import { cache } from "react";
 import { supabaseAdmin } from "@/lib/supabase";
 import { DEFAULT_THEME, type BrandTheme } from "@/lib/theme";
+import { dealershipIdForSlug } from "@/lib/dealerSlugs";
 import { brandLogos } from "@/lib/brandLogo";
 export { DEFAULT_THEME, WGA_THEME, themeCss, fontHref, type BrandTheme } from "@/lib/theme";
 
@@ -75,7 +76,8 @@ async function loadTenantByHost(host: string): Promise<Tenant | null> {
   if (!d) {
     // default tenant: dealer_program_settings.default_dealership_slug, else the first active dealership
     const { data: s } = await supabaseAdmin.from("dealer_program_settings").select("value").eq("key", "default_dealership_slug").maybeSingle();
-    let r = s?.value ? await supabaseAdmin.from("dealer_dealerships").select(SELECT).eq("slug", s.value).maybeSingle() : { data: null };
+    const fallbackId = s?.value ? await dealershipIdForSlug(s.value) : null; // an old slug still finds it
+    let r = fallbackId ? await supabaseAdmin.from("dealer_dealerships").select(SELECT).eq("id", fallbackId).maybeSingle() : { data: null };
     if (!r.data) r = await supabaseAdmin.from("dealer_dealerships").select(SELECT).eq("active", true).order("created_at").limit(1).maybeSingle();
     d = r.data;
   }

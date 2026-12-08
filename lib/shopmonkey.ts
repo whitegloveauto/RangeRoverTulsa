@@ -101,3 +101,46 @@ export async function shopLaborRates(): Promise<{ name: string; rate: number }[]
     return [];
   }
 }
+
+// ---- Dealership renamed → its customer in ShopMonkey ------------------------------------------
+// The ticket builder files each dealer RO under the ShopMonkey customer whose name matches the
+// dealership's name. When a dealership is renamed, rename that customer too, so new ROs stay on
+// the same customer (and its invoices show the new name). Only a customer whose name is exactly
+// the old name is touched; if ShopMonkey already has a customer with the new name, nothing changes.
+const custNorm = (s: unknown) => String(s ?? "").toLowerCase().replace(/[^a-z0-9]+/g, " ").trim();
+const custName = (c: any) => String(c?.companyName || [c?.firstName, c?.lastName].filter(Boolean).join(" ") || c?.name || "");
+
+export async function renameShopMonkeyCustomer(oldName: string, newName: string): Promise<{ ok: boolean; changed: boolean; note: string }> {
+  try {
+    if (custNorm(oldName) === custNorm(newName)) return { ok: true, changed: false, note: "" };
+    const token = await smToken();
+    if (!token) return { ok: false, changed: false, note: "ShopMonkey isn't connected, so its customer name was not changed." };
+    const terms = Array.from(new Set([oldName.toLowerCase().trim(), custNorm(oldName), newName.toLowerCase().trim(), custNorm(newName)].filter(Boolean)));
+    const found = new Map<string, any>();
+    for (const t of terms) {
+      const r = await smRaw(token, "POST", "/customer/search", { limit: 25, where: { normalizedName: { contains: t } } });
+      if (!r.ok) return { ok: false, changed: false, note: `Couldn't search ShopMonkey (${r.status}), so its customer name was not changed.` };
+      const list: any[] = Array.isArray(r.data) ? r.data : Array.isArray(r.data?.data) ? r.data.data : [];
+      for (const c of list) if (c?.id && !c.deleted) found.set(String(c.id), c);
+    }
+    const all = Array.from(found.values());
+    const olds = all.filter((c) => custNorm(custName(c)) === custNorm(oldName));
+    const news = all.filter((c) => custNorm(custName(c)) === custNorm(newName));
+    if (news.length) {
+      return { ok: true, changed: false, note: `ShopMonkey already has a customer named "${custName(news[0])}", so new ROs will go on that customer.${olds.length ? ` The "${custName(olds[0])}" customer was left as it is.` : ""}` };
+    }
+    if (!olds.length) return { ok: true, changed: false, note: `No ShopMonkey customer is named "${oldName}", so nothing changed there.` };
+    let done = 0;
+    const failed: string[] = [];
+    for (const c of olds) {
+      const u = await smRaw(token, "PUT", `/customer/${c.id}`, { companyName: newName });
+      const back = u.ok ? await smRaw(token, "GET", `/customer/${c.id}`) : null;
+      if (back?.ok && custName(back.data) === newName) done++;
+      else failed.push(String(u.ok ? "not saved" : u.status));
+    }
+    if (failed.length) return { ok: false, changed: done > 0, note: `Couldn't rename the ShopMonkey customer "${oldName}" (${failed.join(", ")}). Rename it to "${newName}" in ShopMonkey so new ROs stay on it.` };
+    return { ok: true, changed: true, note: `ShopMonkey customer renamed to "${newName}"${done > 1 ? ` (${done} records)` : ""}.` };
+  } catch (e: any) {
+    return { ok: false, changed: false, note: `Couldn't reach ShopMonkey (${String(e?.message || e).slice(0, 80)}), so its customer name was not changed.` };
+  }
+}
