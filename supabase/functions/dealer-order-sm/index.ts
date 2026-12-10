@@ -54,6 +54,50 @@ async function sm(method: string, path: string, token: string, body?: unknown) {
 
 const cents = (n: number) => Math.round(Number(n || 0) * 100);
 
+// ---- the dealership's ShopMonkey account ----------------------------------------------------
+// Each dealership is linked to ONE ShopMonkey customer: dealer_program_settings "sm-customer:<dealershipId>"
+// = { id, name }, set on the White Glove Dealerships page. Every order goes on that account.
+// Not linked yet: use the oldest customer whose name is exactly the dealership's name (case, spacing and
+// punctuation ignored, never a "closest" match); only if there is none, create one. Either way the result
+// is linked, so a dealership never gets a second account.
+const nameKey = (s: unknown) => String(s ?? "").toLowerCase().replace(/[^a-z0-9]+/g, " ").trim();
+const custName = (c: any) => String(c?.companyName || [c?.firstName, c?.lastName].filter(Boolean).join(" ") || c?.name || "");
+
+async function linkedCustomer(dealershipId: string, token: string): Promise<string | null> {
+  try {
+    const [row] = await sb(`dealer_program_settings?key=eq.${encodeURIComponent("sm-customer:" + dealershipId)}&select=value`);
+    const v = typeof row?.value === "string" ? JSON.parse(row.value) : row?.value;
+    if (!v?.id) return null;
+    const c = await sm("GET", `/customer/${encodeURIComponent(String(v.id))}`, token);
+    const d = c.data?.data ?? c.data;
+    if (c.ok) return d?.id && !d.deleted ? String(d.id) : null; // deleted in ShopMonkey → find/link again
+    return c.status === 404 ? null : String(v.id); // ShopMonkey hiccup: still the linked account, never a new one
+  } catch (_) {
+    return null;
+  }
+}
+
+async function linkCustomer(dealershipId: string, id: string, name: string) {
+  await sb("dealer_program_settings?on_conflict=key", {
+    method: "POST",
+    headers: { Prefer: "resolution=merge-duplicates,return=minimal" },
+    body: JSON.stringify({ key: `sm-customer:${dealershipId}`, value: JSON.stringify({ id, name, linked_at: new Date().toISOString(), by: "ticket builder" }) }),
+  });
+}
+
+async function customerNamed(name: string, token: string): Promise<any | null> {
+  const want = nameKey(name);
+  if (!want) return null;
+  for (const t of Array.from(new Set([name.toLowerCase().trim(), want]))) {
+    const r = await sm("POST", "/customer/search", token, { limit: 50, where: { normalizedName: { contains: t } } });
+    const list = r.data?.data ?? r.data;
+    if (!Array.isArray(list)) continue;
+    const hit = list.filter((c: any) => c?.id && !c.deleted && nameKey(custName(c)) === want);
+    if (hit.length) return hit.sort((a: any, b: any) => String(a.createdDate || "").localeCompare(String(b.createdDate || "")))[0];
+  }
+  return null;
+}
+
 // ---- per-package ticket builds ---------------------------------------------------------------
 type RLine = { kind: "labor" | "material"; name: string; qty: number; price: number | null; cost?: number | null; part_number?: string | null; balance?: boolean };
 type Recipe = { lines: RLine[] };
@@ -258,16 +302,21 @@ Deno.serve(async (req) => {
   const lines: any[] = Array.isArray(q.line_items) ? q.line_items : [];
   const steps: any = {};
   try {
-    // 1. customer (the dealership is the paying customer)
-    let customerId: string | null = null;
-    const search = await sm("POST", "/customer/search", token, { limit: 5, where: { normalizedName: { contains: dealerName.toLowerCase() } } });
-    const found = (search.data?.data ?? search.data ?? []) as any[];
-    const match = Array.isArray(found) ? found.find((c: any) => String(c.companyName || c.name || "").toLowerCase() === dealerName.toLowerCase()) || found[0] : null;
-    if (match?.id) customerId = match.id;
+    // 1. customer — the dealership's own ShopMonkey account (see linkedCustomer). Never a new
+    //    customer per order: once found or created, the account is linked to the dealership.
+    let customerId: string | null = await linkedCustomer(String(q.dealership_id), token);
+    if (customerId) steps.customer = "linked account";
     else {
-      const cr = await sm("POST", "/customer", token, { customerType: "Fleet", companyName: dealerName });
-      customerId = cr.data?.data?.id ?? cr.data?.id ?? null;
-      steps.customerCreate = { status: cr.status, id: customerId };
+      const m = await customerNamed(dealerName, token);
+      if (m) {
+        customerId = String(m.id);
+        steps.customer = `matched by name: ${custName(m)}`;
+      } else {
+        const cr = await sm("POST", "/customer", token, { customerType: "Fleet", companyName: dealerName });
+        customerId = cr.data?.data?.id ?? cr.data?.id ?? null;
+        steps.customerCreate = { status: cr.status, id: customerId };
+      }
+      if (customerId) await linkCustomer(String(q.dealership_id), customerId, m ? custName(m) : dealerName).catch((e) => console.error("linkCustomer", e));
     }
     steps.customerId = customerId;
 

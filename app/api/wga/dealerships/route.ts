@@ -5,7 +5,8 @@ import bcrypt from "bcryptjs";
 import { supabaseAdmin } from "@/lib/supabase";
 import { requireWgaPerm } from "@/lib/session";
 import { cleanSlug, keepOldSlug, slugAliases, slugTakenBy } from "@/lib/dealerSlugs";
-import { renameShopMonkeyCustomer } from "@/lib/shopmonkey";
+import { getShopMonkeyCustomer, searchShopMonkeyCustomers, smCustomerKey, type SmCustomerLink } from "@/lib/shopmonkey";
+import { kvGet, kvSet } from "@/lib/kv";
 
 export const runtime = "nodejs";
 
@@ -22,14 +23,17 @@ export async function GET() {
   const aliases = await slugAliases();
   const dealerships = await Promise.all((d.data || []).map(async (x: any) => {
     const billing = await getBillingTerms(x.id, x.billing_terms);
-    return { ...x, billing, billing_label: termsLabel(billing), old_slugs: Object.keys(aliases).filter((k) => aliases[k] === x.id) };
+    const sm_customer = await kvGet<SmCustomerLink | null>(smCustomerKey(x.id), null);
+    return { ...x, billing, billing_label: termsLabel(billing), old_slugs: Object.keys(aliases).filter((k) => aliases[k] === x.id), sm_customer: sm_customer?.id ? sm_customer : null };
   }));
   return NextResponse.json({ dealerships, users: u.data || [], brands: (brands || []).map((b: any) => ({ ...b, logo_light_url: brandLogos(b).screen })) });
 }
 
 // POST — actions
-//  dealership.update   {id, name?, short_name?, slug?, location?, active?, hide_cost_from_users?, billing_terms?, rename_shopmonkey?}
-//                      a new slug keeps the old one working; a new name can rename the ShopMonkey customer too
+//  dealership.update   {id, name?, short_name?, slug?, location?, active?, hide_cost_from_users?, billing_terms?}
+//                      a new slug keeps the old one working
+//  dealership.sm_search {q}                  ShopMonkey customers matching q
+//  dealership.sm_link   {id, customer_id}    every order for this dealership goes on that ShopMonkey customer
 //  dealership.password {id, password}        (legacy shared password)
 //  user.create         {dealership_id, email, name, role, password}
 //  user.update         {id, name?, role?, active?}
@@ -123,12 +127,23 @@ export async function POST(req: Request) {
         const kept = await keepOldSlug(cur.id, cur.slug, newSlug);
         notes.push(kept ? `Slug is now "${newSlug}" — "${cur.slug}" still works too.` : `Slug is now "${newSlug}", but the old one could not be kept — tell Claude.`);
       }
-      let shopmonkey: { ok: boolean; changed: boolean; note: string } | null = null;
-      if (patch.name && patch.name !== cur.name && b.rename_shopmonkey) {
-        shopmonkey = await renameShopMonkeyCustomer(cur.name, patch.name);
-        if (shopmonkey.note) notes.push(shopmonkey.note);
-      }
-      return NextResponse.json({ ok: true, notes, shopmonkey });
+      return NextResponse.json({ ok: true, notes });
+    }
+    case "dealership.sm_search": {
+      const q = String(b.q || "").trim();
+      if (q.length < 2) return fail("Type at least 2 letters.", 400);
+      const r = await searchShopMonkeyCustomers(q);
+      return r.ok ? NextResponse.json({ ok: true, customers: r.customers }) : fail(r.error || "ShopMonkey search failed.", 502);
+    }
+    case "dealership.sm_link": {
+      if (!b.id || !b.customer_id) return fail("Pick a ShopMonkey customer.", 400);
+      const { data: dl } = await supabaseAdmin.from("dealer_dealerships").select("id").eq("id", b.id).maybeSingle();
+      if (!dl) return fail("Dealership not found.", 404);
+      const c = await getShopMonkeyCustomer(String(b.customer_id));
+      if (!c) return fail("That customer wasn't found in ShopMonkey.", 404);
+      const link: SmCustomerLink = { id: c.id, name: c.name, linked_at: new Date().toISOString(), by: s.userName || "WGA" };
+      if (!(await kvSet(smCustomerKey(dl.id), link))) return fail("Could not save the link.");
+      return NextResponse.json({ ok: true, sm_customer: link });
     }
     case "dealership.billing": {
       // { id, billing: { cycle: receipt|weekly|biweekly|net, net_days?, pay_day?, anchor? } }
