@@ -286,6 +286,18 @@ Deno.serve(async (req) => {
       })),
     });
   }
+  if (body.probe === "customer_for") {
+    // Which ShopMonkey customer the next order from this dealership goes on — looks only, links/creates nothing.
+    const did = String(body.dealership_id || "");
+    const [d] = await sb(`dealer_dealerships?id=eq.${encodeURIComponent(did)}&select=name`);
+    const linked = await linkedCustomer(did, token);
+    if (linked) {
+      const c = await sm("GET", `/customer/${linked}`, token);
+      return json({ dealership: d?.name, source: "linked", id: linked, name: custName(c.data?.data ?? c.data) });
+    }
+    const m = d?.name ? await customerNamed(d.name, token) : null;
+    return json({ dealership: d?.name, source: m ? "name match (would link)" : "none (would create)", id: m?.id ?? null, name: m ? custName(m) : null });
+  }
   if (body.probe === "raw") {
     const r = await sm(body.method || "GET", body.path, token, body.body);
     return json(r);
