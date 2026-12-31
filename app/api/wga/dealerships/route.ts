@@ -7,8 +7,29 @@ import { requireWgaPerm } from "@/lib/session";
 import { cleanSlug, keepOldSlug, slugAliases, slugTakenBy } from "@/lib/dealerSlugs";
 import { getShopMonkeyCustomer, searchShopMonkeyCustomers, smCustomerKey, type SmCustomerLink } from "@/lib/shopmonkey";
 import { kvGet, kvSet } from "@/lib/kv";
+import { isValidHost, normalizeHosts, suggestPortalHost } from "@/lib/portalHost";
+import { addressEnv, addressSetupStatus, setUpPortalAddresses } from "@/lib/portalAddress";
 
 export const runtime = "nodejs";
+
+// Addresses that work without any setup (the site's own netlify.app names) are left out of automatic setup.
+const settable = (hosts: string[]) => hosts.filter((h) => !h.endsWith(".netlify.app") && !h.includes("localhost"));
+
+// Every web address already given to a dealership (other than `exceptId`), with whose it is.
+async function hostsInUse(exceptId: string | null): Promise<Map<string, string>> {
+  const { data } = await supabaseAdmin.from("dealer_dealerships").select("id, name, hostnames");
+  const m = new Map<string, string>();
+  for (const d of data || []) if (d.id !== exceptId) for (const h of normalizeHosts(d.hostnames || [])) m.set(h, d.name);
+  return m;
+}
+
+// The typed addresses, checked: real web addresses, not already another dealership's.
+function checkHosts(hosts: string[], inUse: Map<string, string>): string | null {
+  const bad = hosts.find((h) => !isValidHost(h));
+  if (bad) return `"${bad}" isn't a web address (use something like name.${addressEnv().zone}).`;
+  const clash = hosts.find((h) => inUse.has(h));
+  return clash ? `${clash} is already ${inUse.get(clash)}'s address.` : null;
+}
 
 // GET — dealerships + their users
 export async function GET() {
@@ -26,12 +47,15 @@ export async function GET() {
     const sm_customer = await kvGet<SmCustomerLink | null>(smCustomerKey(x.id), null);
     return { ...x, billing, billing_label: termsLabel(billing), old_slugs: Object.keys(aliases).filter((k) => aliases[k] === x.id), sm_customer: sm_customer?.id ? sm_customer : null };
   }));
-  return NextResponse.json({ dealerships, users: u.data || [], brands: (brands || []).map((b: any) => ({ ...b, logo_light_url: brandLogos(b).screen })) });
+  return NextResponse.json({ dealerships, users: u.data || [], brands: (brands || []).map((b: any) => ({ ...b, logo_light_url: brandLogos(b).screen })), address_setup: addressSetupStatus() });
 }
 
 // POST — actions
-//  dealership.update   {id, name?, short_name?, slug?, location?, active?, hide_cost_from_users?, billing_terms?}
-//                      a new slug keeps the old one working
+//  dealership.create   {name, slug, brand_key, hostnames?, ...}  no address typed = one is made from the name;
+//                      the address is set up in Cloudflare + Netlify right away (HTTPS: dealership.address)
+//  dealership.update   {id, name?, short_name?, slug?, location?, active?, hide_cost_from_users?, billing_terms?, hostnames?}
+//                      a new slug keeps the old one working; a new address is set up like on create
+//  dealership.address  {id, host?}                  set up (or finish setting up) the dealership's address(es)
 //  dealership.sm_search {q}                  ShopMonkey customers matching q
 //  dealership.sm_link   {id, customer_id}    every order for this dealership goes on that ShopMonkey customer
 //  dealership.password {id, password}        (legacy shared password)
@@ -60,7 +84,11 @@ export async function POST(req: Request) {
       if (takenBy) return fail(`That slug is already used by ${takenBy}.`, 400);
       const { data: br } = await supabaseAdmin.from("dealer_brands").select("key, make").eq("key", brand_key).maybeSingle();
       if (!br) return fail("Unknown brand.", 400);
-      const hostnames = String(b.hostnames || "").split(/[,\s]+/).map((h: string) => h.trim().toLowerCase()).filter(Boolean);
+      const inUse = await hostsInUse(null);
+      let hostnames = normalizeHosts(b.hostnames);
+      const hostProblem = checkHosts(hostnames, inUse);
+      if (hostProblem) return fail(hostProblem, 400);
+      if (!hostnames.length) hostnames = [suggestPortalHost(name, br.make, [...inUse.keys()], addressEnv().zone)];
       const sharedPw = await bcrypt.hash(require("crypto").randomBytes(12).toString("base64url"), 10); // unusable until set
       const { data: created, error } = await supabaseAdmin
         .from("dealer_dealerships")
@@ -90,14 +118,16 @@ export async function POST(req: Request) {
         if (String(b.admin_password).length < 8) return fail("Admin password must be 8+ characters.", 400);
         await supabaseAdmin.from("dealer_users").insert({ dealership_id: created.id, email: String(b.admin_email).trim().toLowerCase(), name: b.admin_name || "Dealer admin", role: "admin", password_hash: await bcrypt.hash(String(b.admin_password), 10), must_change_password: true, active: true });
       }
-      return NextResponse.json({ ok: true, id: created.id });
+      // its own web address: DNS + Netlify now; the page asks for the HTTPS certificate next (dealership.address)
+      const address = await setUpPortalAddresses(settable(hostnames), name, { https: false });
+      return NextResponse.json({ ok: true, id: created.id, hostnames, address });
     }
     case "dealership.update": {
       const patch: any = { updated_at: new Date().toISOString() };
       for (const k of ["name", "short_name", "location", "active", "hide_cost_from_users", "billing_terms", "brand_key", "logo_url", "theme_override"]) if (b[k] !== undefined) patch[k] = b[k];
       for (const k of ["name", "short_name", "location"]) if (typeof patch[k] === "string") patch[k] = patch[k].replace(/\s+/g, " ").trim() || (k === "name" ? "" : null);
       if (patch.name === "") return fail("The dealership needs a name.", 400);
-      const { data: cur } = await supabaseAdmin.from("dealer_dealerships").select("id, slug, name").eq("id", b.id).maybeSingle();
+      const { data: cur } = await supabaseAdmin.from("dealer_dealerships").select("id, slug, name, hostnames").eq("id", b.id).maybeSingle();
       if (!cur) return fail("Dealership not found.", 404);
       let newSlug: string | null = null;
       if (b.slug !== undefined) {
@@ -115,7 +145,15 @@ export async function POST(req: Request) {
         if (!Number.isInteger(n) || n < 0 || n > 180) return fail("Net terms must be a whole number of days (0–180).", 400);
         patch.billing_terms = n;
       }
-      if (b.hostnames !== undefined) patch.hostnames = String(Array.isArray(b.hostnames) ? b.hostnames.join(",") : b.hostnames).split(/[,\s]+/).map((h: string) => h.trim().toLowerCase()).filter(Boolean);
+      let addedHosts: string[] = [];
+      if (b.hostnames !== undefined) {
+        const next = normalizeHosts(b.hostnames);
+        const hostProblem = checkHosts(next, await hostsInUse(cur.id));
+        if (hostProblem) return fail(hostProblem, 400);
+        const before = normalizeHosts(cur.hostnames || []);
+        addedHosts = next.filter((h) => !before.includes(h));
+        patch.hostnames = next;
+      }
       if (b.brand_key) {
         const { data: br } = await supabaseAdmin.from("dealer_brands").select("make").eq("key", b.brand_key).maybeSingle();
         if (br) patch.brand = br.make;
@@ -127,7 +165,17 @@ export async function POST(req: Request) {
         const kept = await keepOldSlug(cur.id, cur.slug, newSlug);
         notes.push(kept ? `Slug is now "${newSlug}" — "${cur.slug}" still works too.` : `Slug is now "${newSlug}", but the old one could not be kept — tell Claude.`);
       }
-      return NextResponse.json({ ok: true, notes });
+      const address = addedHosts.length ? await setUpPortalAddresses(settable(addedHosts), patch.name || cur.name, { https: false }) : [];
+      return NextResponse.json({ ok: true, notes, hostnames: patch.hostnames, address });
+    }
+    case "dealership.address": {
+      const { data: dl } = await supabaseAdmin.from("dealer_dealerships").select("id, name, hostnames").eq("id", b.id).maybeSingle();
+      if (!dl) return fail("Dealership not found.", 404);
+      let hosts = settable(normalizeHosts(dl.hostnames || []));
+      if (b.host) hosts = hosts.filter((h) => h === String(b.host).trim().toLowerCase());
+      if (!hosts.length) return fail("This dealership has no web address to set up yet.", 400);
+      const address = await setUpPortalAddresses(hosts, dl.name);
+      return NextResponse.json({ ok: true, address, setup: addressSetupStatus() });
     }
     case "dealership.sm_search": {
       const q = String(b.q || "").trim();

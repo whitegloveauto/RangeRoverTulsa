@@ -116,10 +116,37 @@ empty (the RO's invoice date, else that day). The dealership never sees it (`dea
 The WGA Command iOS app writes `dealer_quotes` / `dealer_order_events` directly (Supabase RLS,
 `is_wga_dealer_staff()`), following the same rules. It does not send dealership emails.
 
-### D · Custom domain
+### D · Web addresses
 
-Netlify → Domain management → Add custom domain → `dealers.whitegloveauto.app`.
-Add the CNAME record it gives you at your DNS provider.
+The White Glove side lives at `dealers.whitegloveauto.app`. Each dealership has its own address
+(`name.whitegloveauto.app`) in `dealer_dealerships.hostnames`; that's how the portal knows whose
+portal it is (`lib/tenant.ts`).
+
+**Set up automatically** (`lib/portalAddress.ts`). Creating a dealership (WGA → Dealerships → Add
+dealership) fills in an address from the name — initials plus the make, e.g. "Jane Doe Ford" →
+`jdford.whitegloveauto.app` — and setting it up takes three steps that now happen by themselves:
+
+1. Cloudflare DNS: `CNAME name → rangerovertulsa.netlify.app`, DNS only. A name that already has a
+   different record is never changed; it is reported instead.
+2. Netlify: the address is added to this site's domain aliases (every existing alias is kept).
+3. HTTPS: the site's Let's Encrypt certificate is renewed so it covers the new address.
+
+Adding an address later (the card's "edit") does the same. The card's "set up" checks an address and
+finishes anything missing (for example a certificate that wasn't ready yet).
+
+It is switched on by two **secret** environment variables on this Netlify site (Site configuration →
+Environment variables; mark them as secret, scope Functions). A new deploy is needed after adding them.
+
+- `NETLIFY_API_TOKEN` — Netlify → User settings → Applications → Personal access tokens → New access token.
+- `CLOUDFLARE_API_TOKEN` — Cloudflare → My Profile → API Tokens → Create Token → "Edit zone DNS" template,
+  Zone Resources: Include · Specific zone · whitegloveauto.app.
+
+Optional: `PORTAL_DNS_ZONE` (default `whitegloveauto.app`), `PORTAL_CNAME_TARGET` (default
+`rangerovertulsa.netlify.app`), `PORTAL_NETLIFY_SITE_ID` (default: `SITE_ID`, else the target name).
+
+**By hand** (when the keys aren't set, or for an address outside whitegloveauto.app): Netlify → Domain
+management → Add domain alias; Cloudflare DNS → CNAME to `rangerovertulsa.netlify.app`, DNS only;
+then Netlify → HTTPS → Renew certificate.
 
 ---
 
