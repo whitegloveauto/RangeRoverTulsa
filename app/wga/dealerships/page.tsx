@@ -6,6 +6,7 @@ import WgaHeader from "@/components/WgaHeader";
 import { hasPerm } from "@/lib/perms";
 import { useWgaSession } from "@/lib/useDealerSession";
 import type { DealerUser } from "@/lib/types";
+import { PORTAL_ZONE_DEFAULT, normalizeHosts, suggestPortalHost } from "@/lib/portalHost";
 
 interface DealershipRow {
   id: string;
@@ -27,6 +28,10 @@ interface DealershipRow {
 }
 interface SmCustomerHit { id: string; name: string; type: string; email: string | null; phone: string | null; created: string | null }
 interface BrandRow { key: string; name: string; make: string; logo_light_url: string; theme: Record<string, string>; tagline: string | null }
+// A dealership's own web address: what automatic setup did (Cloudflare DNS, Netlify alias, HTTPS certificate).
+interface AddressResult { host: string; dns: string; netlify: string; https: string; note?: string }
+interface AddressSetup { ready: boolean; missing: string[]; zone: string; target: string }
+interface AddressRun { title: string; results: AddressResult[]; busy: boolean }
 
 // WGA admin: dealerships, their logins, passwords and visibility settings.
 export default function WgaDealershipsPage() {
@@ -35,6 +40,8 @@ export default function WgaDealershipsPage() {
   const [users, setUsers] = useState<DealerUser[]>([]);
   const [brands, setBrands] = useState<BrandRow[]>([]);
   const [msg, setMsg] = useState("");
+  const [setup, setSetup] = useState<AddressSetup | null>(null);
+  const [addr, setAddr] = useState<AddressRun | null>(null);
   const [modal, setModal] = useState<null | { kind: "user"; dealership: DealershipRow } | { kind: "pw"; user: DealerUser } | { kind: "dpw"; dealership: DealershipRow } | { kind: "new" } | { kind: "brand"; brand?: BrandRow } | { kind: "edit"; dealership: DealershipRow } | { kind: "sm"; dealership: DealershipRow }>(null);
 
   async function load() {
@@ -44,6 +51,7 @@ export default function WgaDealershipsPage() {
       setDealerships(d.dealerships || []);
       setUsers(d.users || []);
       setBrands(d.brands || []);
+      setSetup(d.address_setup || null);
     }
   }
   useEffect(() => {
@@ -70,6 +78,29 @@ export default function WgaDealershipsPage() {
     const d = await r.json();
     if (!r.ok) throw new Error(d.error || "Failed");
     await load();
+    return d;
+  }
+
+  // Sets up (or finishes setting up) a dealership's own web address, one address at a time.
+  // `first` = what saving the dealership already did (DNS + Netlify); this adds the HTTPS step.
+  async function setUpAddresses(d: { id: string; name: string; hostnames: string[] | null }, first?: AddressResult[]) {
+    const hosts = normalizeHosts(d.hostnames || []).filter((h) => !h.endsWith(".netlify.app"));
+    if (!hosts.length) return;
+    const results: AddressResult[] = hosts.map((h) => first?.find((x) => x.host === h) || { host: h, dns: "pending", netlify: "pending", https: "pending" });
+    setAddr({ title: d.name, results: [...results], busy: true });
+    for (let i = 0; i < hosts.length; i++) {
+      const prior = first?.find((x) => x.host === hosts[i]);
+      if (prior && (prior.dns === "skipped" || prior.dns === "conflict" || prior.dns === "error" || prior.netlify === "error")) continue; // nothing more it can do by itself
+      try {
+        const r = await fetch("/api/wga/dealerships", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ action: "dealership.address", id: d.id, host: hosts[i] }) });
+        const j = await r.json().catch(() => ({}));
+        results[i] = r.ok && j.address?.[0] ? j.address[0] : { host: hosts[i], dns: "error", netlify: "skipped", https: "skipped", note: j.error || "Setup failed." };
+      } catch {
+        results[i] = { host: hosts[i], dns: "error", netlify: "skipped", https: "skipped", note: "Couldn't reach the server." };
+      }
+      setAddr({ title: d.name, results: [...results], busy: i < hosts.length - 1 });
+    }
+    setAddr({ title: d.name, results: [...results], busy: false });
   }
 
   if (!ready || !session) return <div className="frame"><main><div className="loading-stage"><div className="loading-text">Loading…</div></div></main></div>;
@@ -93,6 +124,7 @@ export default function WgaDealershipsPage() {
             <span className="grow" />
           </div>
           {msg ? <div className="notice warn">{msg}</div> : null}
+          {addr ? <AddressPanel addr={addr} onClose={() => setAddr(null)} /> : null}
 
           {dealerships.map((d) => {
             const du = users.filter((u) => u.dealership_id === d.id);
@@ -115,7 +147,8 @@ export default function WgaDealershipsPage() {
                       <button className="link-btn" onClick={() => setModal({ kind: "sm", dealership: d })}>{d.sm_customer ? "change" : "link account"}</button>
                     </div>
                     <div style={{ fontSize: 11, color: "var(--text-3)", marginTop: 4 }}>Portal: {(d.hostnames || []).length ? (d.hostnames || []).map((h) => <a key={h} href={`https://${h}`} target="_blank" rel="noreferrer" style={{ color: "var(--gold)", marginRight: 10 }}>{h}</a>) : <span>no hostname yet</span>}
-                      <button className="link-btn" onClick={() => { const v = prompt("Hostnames for this dealership (comma separated):", (d.hostnames || []).join(", ")); if (v !== null) act({ action: "dealership.update", id: d.id, hostnames: v }).catch((er) => setMsg(er.message)); }}>edit</button>
+                      <button className="link-btn" onClick={() => { const v = prompt("Hostnames for this dealership (comma separated):", (d.hostnames || []).join(", ")); if (v !== null) act({ action: "dealership.update", id: d.id, hostnames: v }).then((res) => { if (res?.address?.length) setUpAddresses({ id: d.id, name: d.name, hostnames: res.address.map((x: AddressResult) => x.host) }, res.address); }).catch((er) => setMsg(er.message)); }}>edit</button>
+                      {(d.hostnames || []).some((h) => !h.endsWith(".netlify.app")) ? <button className="link-btn" title="Check the address in Cloudflare and Netlify and fix what's missing" onClick={() => setUpAddresses(d)}>set up</button> : null}
                     </div>
                   </div>
                   <div style={{ display: "flex", gap: 8, flexWrap: "wrap" }}>
@@ -208,13 +241,35 @@ export default function WgaDealershipsPage() {
           </div>
         </div>
       </main>
-      {modal ? <Modal modal={modal} onClose={() => setModal(null)} act={act} brands={brands} dealerships={dealerships} reload={load} /> : null}
+      {modal ? <Modal modal={modal} onClose={() => setModal(null)} act={act} brands={brands} dealerships={dealerships} reload={load} setup={setup} onCreated={(res, name) => { if (res?.address?.length) setUpAddresses({ id: res.id, name, hostnames: res.address.map((x: AddressResult) => x.host) }, res.address); }} /> : null}
     </div>
   );
 }
 
-function Modal({ modal, onClose, act, brands, dealerships, reload }: { modal: any; onClose: () => void; act: (b: any) => Promise<void>; brands: BrandRow[]; dealerships: DealershipRow[]; reload: () => Promise<void> }) {
-  if (modal.kind === "new") return <NewDealershipModal onClose={onClose} act={act} brands={brands} dealerships={dealerships} />;
+const STEP_MARK: Record<string, string> = { done: "✓", exists: "✓", pending: "…", conflict: "✕", error: "✕", skipped: "–" };
+const stepOk = (x: string) => x === "done" || x === "exists";
+
+function AddressPanel({ addr, onClose }: { addr: AddressRun; onClose: () => void }) {
+  const allLive = !addr.busy && addr.results.every((x) => stepOk(x.dns) && stepOk(x.netlify) && stepOk(x.https));
+  return (
+    <div className={"notice" + (allLive ? " ok" : "")} style={{ textAlign: "left" }}>
+      <div style={{ display: "flex", justifyContent: "space-between", gap: 12 }}>
+        <b>Web address · {addr.title}{addr.busy ? " — setting up…" : ""}</b>
+        {addr.busy ? null : <button className="link-btn" onClick={onClose}>close</button>}
+      </div>
+      {addr.results.map((x) => (
+        <div key={x.host} style={{ marginTop: 6, fontSize: 12 }}>
+          <b>{x.host}</b>: Cloudflare DNS {STEP_MARK[x.dns] || x.dns} · Netlify {STEP_MARK[x.netlify] || x.netlify} · HTTPS {STEP_MARK[x.https] || x.https}
+          {stepOk(x.dns) && stepOk(x.netlify) && stepOk(x.https) ? <> — live: <a href={`https://${x.host}`} target="_blank" rel="noreferrer" style={{ color: "var(--gold)" }}>open</a></> : null}
+          {x.note ? <div style={{ color: "var(--text-3)", marginTop: 2 }}>{x.note}</div> : null}
+        </div>
+      ))}
+    </div>
+  );
+}
+
+function Modal({ modal, onClose, act, brands, dealerships, reload, setup, onCreated }: { modal: any; onClose: () => void; act: (b: any) => Promise<any>; brands: BrandRow[]; dealerships: DealershipRow[]; reload: () => Promise<void>; setup: AddressSetup | null; onCreated: (res: any, name: string) => void }) {
+  if (modal.kind === "new") return <NewDealershipModal onClose={onClose} act={act} brands={brands} dealerships={dealerships} setup={setup} onCreated={onCreated} />;
   if (modal.kind === "brand") return <BrandModal onClose={onClose} brand={modal.brand} brands={brands} reload={reload} />;
   if (modal.kind === "edit") return <EditDealershipModal onClose={onClose} dealership={modal.dealership} reload={reload} />;
   if (modal.kind === "sm") return <SmCustomerModal onClose={onClose} dealership={modal.dealership} reload={reload} />;
@@ -513,20 +568,26 @@ function BillingField({ value, onSave }: { value: Billing; onSave: (b: Billing) 
 
 const inputStyle = { width: "100%", background: "var(--bg)", border: "1px solid var(--stroke)", color: "var(--text)", padding: "10px 12px", fontFamily: "inherit", fontSize: 13 } as const;
 
-function NewDealershipModal({ onClose, act, brands, dealerships }: { onClose: () => void; act: (b: any) => Promise<void>; brands: BrandRow[]; dealerships: DealershipRow[] }) {
+function NewDealershipModal({ onClose, act, brands, dealerships, setup, onCreated }: { onClose: () => void; act: (b: any) => Promise<any>; brands: BrandRow[]; dealerships: DealershipRow[]; setup: AddressSetup | null; onCreated: (res: any, name: string) => void }) {
   const [f, setF] = useState<any>({ name: "", slug: "", short_name: "", brand_key: brands[0]?.key || "", location: "", hostnames: "", billing_terms: 30, copy_pricing_from: "", admin_name: "", admin_email: "", admin_password: "" });
   const [err, setErr] = useState("");
   const [busy, setBusy] = useState(false);
   const set = (k: string, v: any) => setF((x: any) => ({ ...x, [k]: v }));
   const [slugTouched, setSlugTouched] = useState(false);
+  const [hostTouched, setHostTouched] = useState(false);
+  const zone = setup?.zone || PORTAL_ZONE_DEFAULT;
+  const taken = dealerships.flatMap((d) => d.hostnames || []);
+  // their address follows the name and brand until it's typed over: "Jane Doe Ford" -> jdford.<zone>
+  const suggestHost = (name: string, brandKey: string) => (name.trim() ? suggestPortalHost(name, brands.find((b) => b.key === brandKey)?.make || "", taken, zone) : "");
   const siblings = dealerships.filter((d) => d.brand_key === f.brand_key);
   async function go(e: React.FormEvent) {
     e.preventDefault();
     setBusy(true);
     setErr("");
     try {
-      await act({ action: "dealership.create", ...f, billing_terms: Number(f.billing_terms) || 30 });
+      const res = await act({ action: "dealership.create", ...f, billing_terms: Number(f.billing_terms) || 30 });
       onClose();
+      onCreated(res, f.name);
     } catch (er: any) {
       setErr(er.message);
       setBusy(false);
@@ -537,12 +598,12 @@ function NewDealershipModal({ onClose, act, brands, dealerships }: { onClose: ()
       <form className="modal" onClick={(e) => e.stopPropagation()} onSubmit={go} style={{ maxWidth: 560 }}>
         <h3>Add dealership</h3>
         <div style={{ display: "grid", gap: 12, gridTemplateColumns: "1fr 1fr" }}>
-          <div className="field" style={{ gridColumn: "1 / -1" }}><label>Dealership name</label><input value={f.name} onChange={(e) => { const v = e.target.value; set("name", v); if (!slugTouched) set("slug", slugify(v)); }} required placeholder="BMW of Tulsa" /></div>
+          <div className="field" style={{ gridColumn: "1 / -1" }}><label>Dealership name</label><input value={f.name} onChange={(e) => { const v = e.target.value; set("name", v); if (!slugTouched) set("slug", slugify(v)); if (!hostTouched) set("hostnames", suggestHost(v, f.brand_key)); }} required placeholder="BMW of Tulsa" /></div>
           <div className="field"><label>Slug</label><input value={f.slug} onChange={(e) => { setSlugTouched(true); set("slug", e.target.value); }} required placeholder="bmw-tulsa" autoCapitalize="none" autoCorrect="off" spellCheck={false} /></div>
           <div className="field"><label>Short name</label><input value={f.short_name} onChange={(e) => set("short_name", e.target.value)} placeholder="BMW Tulsa" /></div>
-          <div className="field"><label>Brand</label><select value={f.brand_key} onChange={(e) => set("brand_key", e.target.value)} required>{brands.map((b) => <option key={b.key} value={b.key}>{b.name}</option>)}</select></div>
+          <div className="field"><label>Brand</label><select value={f.brand_key} onChange={(e) => { const k = e.target.value; set("brand_key", k); if (!hostTouched) set("hostnames", suggestHost(f.name, k)); }} required>{brands.map((b) => <option key={b.key} value={b.key}>{b.name}</option>)}</select></div>
           <div className="field"><label>Location</label><input value={f.location} onChange={(e) => set("location", e.target.value)} placeholder="Tulsa, Oklahoma" /></div>
-          <div className="field" style={{ gridColumn: "1 / -1" }}><label>Portal hostname(s)</label><input value={f.hostnames} onChange={(e) => set("hostnames", e.target.value)} placeholder="bmwt.whitegloveauto.app" /><p style={{ fontSize: 11, color: "var(--text-3)", marginTop: 6 }}>The dealership&apos;s own link (e.g. lrt = Land Rover Tulsa). It goes live once the same address is added to the site in Netlify (Domain management → Add a domain alias) and in Cloudflare DNS (CNAME → rangerovertulsa.netlify.app, DNS only).</p></div>
+          <div className="field" style={{ gridColumn: "1 / -1" }}><label>Portal web address</label><input value={f.hostnames} onChange={(e) => { setHostTouched(true); set("hostnames", e.target.value); }} placeholder={`abcford.${zone}`} autoCapitalize="none" autoCorrect="off" spellCheck={false} /><p style={{ fontSize: 11, color: "var(--text-3)", marginTop: 6 }}>{setup?.ready ? <>Filled in from the name (change it if you like). Creating the dealership sets the address up by itself in Cloudflare and Netlify, with HTTPS; it&apos;s usually live within a minute.</> : <>Filled in from the name. Automatic setup is off until {(setup?.missing || ["NETLIFY_API_TOKEN", "CLOUDFLARE_API_TOKEN"]).join(" and ")} {(setup?.missing || [1, 2]).length > 1 ? "are" : "is"} added in Netlify (see the README). Until then add the address by hand: Netlify (Domain management → Add a domain alias) and Cloudflare DNS (CNAME → {setup?.target || "rangerovertulsa.netlify.app"}, DNS only).</>}</p></div>
           <div className="field"><label>Billing terms (net days)</label><input inputMode="numeric" value={f.billing_terms} onChange={(e) => cleanChange(e, (x) => x.replace(/\D/g, "").slice(0, 3), (v) => set("billing_terms", v))} placeholder="30" /></div>
           <div className="field"><label>Copy pricing from</label><select value={f.copy_pricing_from} onChange={(e) => set("copy_pricing_from", e.target.value)}><option value="">Start empty</option>{siblings.map((d) => <option key={d.id} value={d.id}>{d.name}</option>)}</select></div>
           <div style={{ gridColumn: "1 / -1", fontSize: 10, letterSpacing: "0.18em", textTransform: "uppercase", color: "var(--text-3)", marginTop: 6 }}>First dealer admin login (optional)</div>
